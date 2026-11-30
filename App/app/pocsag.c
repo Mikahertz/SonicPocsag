@@ -146,15 +146,25 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define BATCH_WORDS 16u
 #define HUNT        0xFFu
 #define FUNC_NUMERIC 0u
-#define AUTO_MIN_ALPHA 6u
-#define AUTO_MIN_LETTERS 4u
-#define AUTO_MARGIN    9
 #define MSG_MAX     254u       /* plafond stockage/affichage (fusion incluse) */
 #define GAP         0x7Fu
 #define BAD_RUN     5u      /* Tolère 5 mots consécutifs mauvais avant de couper la page */
 
 /* Seuil de rejet des messages trop courts (tone-only inclus). */
-#define POCSAG_MIN_MSG_LEN  10u
+#define POCSAG_MIN_MSG_LEN  6u
+
+/* Tables de décodage POCSAG */
+static const char NUMERIC[16] = {'0','1','2','3','4','5','6','7','8','9','*','U',' ','-',')','('};
+static const char ALPHA[128] = {
+    /* 0x00-0x0F */ '@','A','B','C','D','E','F','G','H','I','J','K','L','M','N','O',
+    /* 0x10-0x1F */ 'P','Q','R','S','T','U','V','W','X','Y','Z','[','\\',']','^','_',
+    /* 0x20-0x2F */ ' ','!','"','#','$','%','&',0x27,'(',')','*','+',',','-','.','/',
+    /* 0x30-0x3F */ '0','1','2','3','4','5','6','7','8','9',':',';','<','=','>','?',
+    /* 0x40-0x4F */ '@','a','b','c','d','e','f','g','h','i','j','k','l','m','n','o',
+    /* 0x50-0x5F */ 'p','q','r','s','t','u','v','w','x','y','z','{','|','}','~',0x7F,
+    /* 0x60-0x6F */ 0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,
+    /* 0x70-0x7F */ 0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F
+};
 
 /* ============================================================
  * Stockage flash (0x012000–0x017FFF, 24 576 o, 6 secteurs de 4 Ko)
@@ -267,8 +277,10 @@ typedef struct {
     uint16_t step;
     uint16_t dup;
     uint8_t  live;
-    char     text[MSG_MAX];
-    char     atext[MSG_MAX];
+    char     text[MSG_MAX];    /* résultat final (choisi) */
+    char     atext[MSG_MAX];   /* décodage alpha 7-bit (pour func=0) */
+    char     ntext[MSG_MAX];   /* décodage numeric 4-bit (pour func=0) */
+    uint16_t nlen;             /* longueur numeric */
 } sl_t;
 
 typedef struct {
@@ -681,43 +693,156 @@ static uint8_t pocsag_channel_mod_at(int8_t listIdx, uint16_t idx)
 }
 
 /* ============================================================
- * Décodage (app POCSAG RX, inchangé + comptage BCH)
+ * Décodage POCSAG - double décodage pour func=0 (numeric + alpha)
  * ============================================================ */
-static bool preferAlpha(const sl_t *m, unsigned nn){
-    if(m->func != FUNC_NUMERIC || m->alen < AUTO_MIN_ALPHA) return false;
-    int score = -(int)m->actrl * 8, letters = 0;
-    unsigned spaces = 0, words = 0, run = 0;
-    for(unsigned i = 0; i < m->alen; i++){
+
+/* Évalue la qualité d'un texte décodé : retourne un score (plus haut = meilleur) */
+static int scoreText(const char *text, unsigned len, bool isAlpha) {
+    if (len == 0) return -1000;
+
+    int score = 0;
+    unsigned letters = 0, spaces = 0, words = 0, run = 0, printable = 0, gaps = 0;
+
+    for (unsigned i = 0; i < len; i++) {
+        unsigned ch = (uint8_t)text[i];
+        if (ch == GAP) { gaps++; continue; }
+        printable++;
+
+        if (isAlpha) {
+            if ((ch | 32u) - 'a' < 26u) { score += 3; letters++; run++; continue; }
+            if (run >= 2u) words++;
+            run = 0;
+            if (ch == ' ') { score++; spaces++; }
+            else if (ch >= 32 && ch < 127) { score += 1; }  // ponctuation imprimable
+            else { score -= 5; }  // caractère de contrôle
+        } else {
+            // Mode numeric : chiffres, *, U, espace, -, ), (
+            if (ch - '0' < 10u) score += 1;
+            else if (ch == '*' || ch == 'U' || ch == ' ' || ch == '-' || ch == ')' || ch == '(') score += 1;
+            else score -= 3;
+        }
+    }
+    if (run >= 2u) words++;
+
+    // Pénalité pour trop de GAPs
+    if (gaps * 2 > len) score -= 50;
+
+    // Bonus pour texte alpha avec mots/spaces
+    if (isAlpha) {
+        if (letters >= 3 && spaces >= 1 && words >= 1) score += 20;
+        if (letters * 2 >= (int)len && letters >= 2) score += 15;
+    }
+
+    return score;
+}
+
+/* Choisit le meilleur décodage pour func=0 : alpha vs numeric */
+static void selectBestDecoding(sl_t *m) {
+    if (m->func != FUNC_NUMERIC) return;  // func!=0 : déjà alpha (func=3) ou autre
+
+    // Si pas de texte alpha décodé, garder le numeric
+    if (m->alen == 0) {
+        m->alpha = 0;
+        m->len = m->nlen;
+        return;
+    }
+
+    // Si le decode alpha a trop de caractères invalides (>= 50%), préférer numeric
+    unsigned alphaInvalid = 0;
+    for (unsigned i = 0; i < m->alen; i++) {
         unsigned ch = (uint8_t)m->atext[i];
-        if(ch == GAP) continue;
-        if((ch | 32u) - 'a' < 26u){ score += 3; letters++; run++; continue; }
-        if(run >= 2u) words++;
-        run = 0;
-        if(ch == ' '){ score++; spaces++; }
-        else return false;
+        if (ch == GAP || ch < 32 || ch >= 127) alphaInvalid++;
     }
-    if(run >= 2u) words++;
-    for(unsigned i = 0; i < nn; i++){
-        unsigned ch = (uint8_t)m->text[i];
-        if(ch == GAP) continue;
-        if(ch - '0' < 10u) score -= 2;
-        else if(ch == ' ' || ch == '-') score--;
-        else score += 4;
+
+    // Compter les lettres dans alpha decode (case-insensitive)
+    unsigned alphaLetters = 0;
+    for (unsigned i = 0; i < m->alen; i++) {
+        char c = m->atext[i];
+        if ((c | 32u) - 'a' < 26u) alphaLetters++;
     }
-    return (unsigned)letters >= AUTO_MIN_LETTERS && spaces >= 2u && words >= 3u &&
-           (unsigned)letters * 3u >= m->alen * 2u && score >= AUTO_MARGIN;
+
+    // Compter les espaces et mots dans alpha
+    unsigned alphaSpaces = 0, alphaWords = 0, alphaRun = 0;
+    for (unsigned i = 0; i < m->alen; i++) {
+        unsigned ch = (uint8_t)m->atext[i];
+        if (ch == GAP) continue;  // Skip GAP characters
+        char c = (char)ch;
+        if (c == ' ') {
+            alphaSpaces++;
+            if(alphaRun >= 2u) alphaWords++;
+            alphaRun = 0;
+        }
+        else if (c >= 32 && c < 127 && ((c | 32u) - 'a') >= 26u) {
+            alphaRun = 0;  // Non-letter printable resets run (digits, punctuation)
+        }
+        else if (c >= 32 && c < 127) {
+            alphaRun++;  // Letter or other printable
+        }
+    }
+    if (alphaRun >= 2u) alphaWords++;
+
+    // Score des deux décodages
+    int alphaScore = scoreText(m->atext, m->alen, true);
+    int numericScore = scoreText(m->ntext, m->nlen, false);
+
+    // Décision: choisir alpha si:
+    // 1. Score alpha > score numeric ET alpha valide (> 50% chars valides)
+    // 2. OU alpha a une vraie structure (lettres + espaces + mots)
+    // 3. OU alpha a beaucoup de lettres (>20%) ET peu d'invalides
+    // 4. OU très haute confiance BCH ET alpha a au moins 1 lettre
+    // 5. OU alpha a au moins 2 lettres ET numeric contient des caractères typiques d'alpha
+
+    bool alphaValid = (m->alen > m->nlen * 0.5);  // At most 50% invalid
+    bool hasAlphaStructure = (alphaLetters >= 2 && alphaSpaces >= 1 && alphaWords >= 1);
+    bool hasManyLetters = (alphaLetters > m->alen * 0.2 && alphaLetters >= 2);
+
+    // Check if numeric has "alpha-like" characters (U, * suggest alpha encoding)
+    bool numericHasAlphaChars = false;
+    for (unsigned i = 0; i < m->nlen && !numericHasAlphaChars; i++) {
+        char c = m->ntext[i];
+        if (c == 'U' || c == 'u' || c == '*') numericHasAlphaChars = true;
+    }
+
+    if (alphaScore > numericScore && alphaValid) {
+        m->alpha = 1;
+        pocsag_memcpy(m->text, m->atext, m->alen);
+        m->len = m->alen;
+    } else if (hasAlphaStructure) {
+        m->alpha = 1;
+        pocsag_memcpy(m->text, m->atext, m->alen);
+        m->len = m->alen;
+    } else if (hasManyLetters && alphaInvalid * 2 < m->alen) {
+        m->alpha = 1;
+        pocsag_memcpy(m->text, m->atext, m->alen);
+        m->len = m->alen;
+    } else if (m->nBad == 0 && m->nFixed <= 2 && alphaLetters >= 1) {
+        m->alpha = 1;
+        pocsag_memcpy(m->text, m->atext, m->alen);
+        m->len = m->alen;
+    } else if (alphaLetters >= 2 && numericHasAlphaChars) {
+        // Numeric decode has U/* characters - likely alpha was intended
+        m->alpha = 1;
+        pocsag_memcpy(m->text, m->atext, m->alen);
+        m->len = m->alen;
+    } else {
+        m->alpha = 0;
+        pocsag_memcpy(m->text, m->ntext, m->nlen);
+        m->len = m->nlen;
+    }
 }
 
 static void closePage(sl_t *m){
     if(!m->has) return;
     m->has = 0;
+
+    // Pour func=0 : choisir le meilleur décodage (alpha vs numeric)
+    if (m->func == FUNC_NUMERIC) {
+        selectBestDecoding(m);
+    }
+
     unsigned nn = m->len;
     while(nn && m->text[nn - 1u] == ' ') nn--;
-    m->alpha = (uint8_t)preferAlpha(m, nn);
-    if(m->alpha){
-        pocsag_memcpy(m->text, m->atext, m->alen);
-        m->len = m->alen;
-    }
+    m->len = nn;
 
     const uint8_t *t = (const uint8_t *)m->text;
     unsigned n = m->len, gaps = 0, lost = 0;
@@ -726,18 +851,15 @@ static void closePage(sl_t *m){
     for(unsigned i = 0; i < n; i++) gaps += t[i] == GAP;
 
     if (g.filterOn) {
-        /* Numérique pur sans alpha : rejeté (uniquement si filtre actif). */
-        if(m->func == FUNC_NUMERIC && n > 0u && !m->alpha)
-            return;
-
+        if(!n || 2u * gaps > n) return;  // Reject empty or too many gaps
         if(n < POCSAG_MIN_MSG_LEN) return;
-        if(2u * gaps > n) return;
 
         /* Rejet si trop de mots BCH corrigés (page douteuse). */
         if(m->nBad + m->nFixed > 8u && m->nFixed * 2u > m->nBad + m->nFixed)
             return;
 
-        /* Rejet des messages sans aucune lettre (bruit, fausses pages). */
+        /* Rejet des messages sans aucune lettre (bruit, fausses pages).
+         * Mais accepter si alpha détecté. */
         {
             unsigned letters = 0;
             for (unsigned i = 0; i < n; i++) {
@@ -745,7 +867,7 @@ static void closePage(sl_t *m){
                 if (ch == GAP) continue;
                 if ((ch | 32u) - 'a' < 26u) letters++;
             }
-            if (letters == 0u) return;
+            if (letters == 0u && !m->alpha) return;
         }
     }
 
@@ -759,6 +881,7 @@ static void closePage(sl_t *m){
         for(unsigned i = 0; i < n; i++)
             s_merged[i] = ((uint8_t)t[i] == GAP) ? '?' : (char)t[i];
 
+        // Always merge/update when alpha is detected - this is a func=0 message that should be alpha
         if(PAGE_GET_ALPHA(&q) != m->alpha){
             if(!m->alpha) return;
             page_set_alpha(&q, 1);
@@ -785,14 +908,21 @@ static void closePage(sl_t *m){
         return;
     }
 
-    unsigned msg_len = n;
+    // Handle empty message case: if n is 0, store a placeholder byte
+    unsigned msg_len = n ? n : 1u;
     if ((uint32_t)g_hdr.pool_head + msg_len > POCSAG_POOL_SIZE)
         g_hdr.pool_head = 0;
     uint16_t current_offset = g_hdr.pool_head;
 
-    for(unsigned i = 0; i < n; i++)
-        g_pool_ram[i] = ((uint8_t)t[i] == GAP) ? '?' : (char)t[i];
-    pocsag_pool_write(current_offset, g_pool_ram, n);
+    if (n == 0) {
+        // Store the lost character (stripped trailing GAP/space)
+        g_pool_ram[0] = (char)(lost ? '?' : ' ');
+        pocsag_pool_write(current_offset, g_pool_ram, 1u);
+    } else {
+        for(unsigned i = 0; i < n; i++)
+            g_pool_ram[i] = ((uint8_t)t[i] == GAP) ? '?' : (char)t[i];
+        pocsag_pool_write(current_offset, g_pool_ram, n);
+    }
     g_hdr.pool_head = (uint16_t)((current_offset + msg_len) % POCSAG_POOL_SIZE);
 
     g_hdr.head = (uint16_t)((g_hdr.head + MAX_MSGS - 1u) % MAX_MSGS);
@@ -852,14 +982,16 @@ static unsigned fix(uint32_t *pcw){
     return q;
 }
 
-static const char NUMERIC[16] = {'0','1','2','3','4','5','6','7','8','9','*','U',' ','-',')','('};
-
 static void addc(sl_t *m, unsigned ch){
     if(m->len < MSG_MAX) m->text[m->len++] = (char)ch;
 }
 static void adda(sl_t *m, unsigned ch){
     if(m->alen < MSG_MAX) m->atext[m->alen++] = (char)ch;
 }
+static void addn(sl_t *m, unsigned ch){
+    if(m->nlen < MSG_MAX) m->ntext[m->nlen++] = (char)ch;
+}
+
 static void codeword(sl_t *m, uint32_t cw){
     unsigned good = fix(&cw);
     if(!good){
@@ -872,21 +1004,36 @@ static void codeword(sl_t *m, uint32_t cw){
             if(good == 2u) good = 0;
         }
     }
-    unsigned n = m->func == FUNC_NUMERIC ? 4u : 7u;
+
+    // Pour func=0, on décode EN PARALLÈLE : 4-bit numeric ET 7-bit alpha
+    // Pour func=3 (alpha), seulement 7-bit alpha
+    // Pour autres func, seulement 4-bit numeric
+    bool decodeAlpha = (m->func == FUNC_NUMERIC) || (m->func == 3);
+    bool decodeNumeric = (m->func == FUNC_NUMERIC);
+
+    unsigned nAlpha = 7u;
+    unsigned nNumeric = 4u;
+
     if(!good || cw + 1u < 2u){
         if(!m->has) return;
         if(++m->badrun >= BAD_RUN){ closePage(m); return; }
-        unsigned left = m->na + 20u;
-        for(; left >= n; left -= n) addc(m, GAP);
-        m->na = (uint8_t)left;
-        m->acc = 0;
-        m->taint = left != 0u;
-        if(m->func == FUNC_NUMERIC){
-            left = m->ana + 20u;
-            for(; left >= 7u; left -= 7u) adda(m, GAP);
+
+        // Alpha path
+        if (decodeAlpha) {
+            unsigned left = m->ana + 20u;
+            for(; left >= nAlpha; left -= nAlpha) adda(m, GAP);
             m->ana = (uint8_t)left;
             m->aacc = 0;
             m->ataint = left != 0u;
+        }
+
+        // Numeric path
+        if (decodeNumeric) {
+            unsigned left = m->na + 20u;
+            for(; left >= nNumeric; left -= nNumeric) addn(m, GAP);
+            m->na = (uint8_t)left;
+            m->acc = 0;
+            m->taint = left != 0u;
         }
         return;
     }
@@ -896,26 +1043,34 @@ static void codeword(sl_t *m, uint32_t cw){
     if(cw >> 31){
         if(!m->has) return;
         m->badrun = 0;
+
+        // Traiter les 20 bits de données (bits 30..11)
         for(unsigned i = 30; i > 10u; i--){
             unsigned bit = (cw >> i) & 1u;
-            m->acc |= (uint8_t)(bit << m->na);
-            if(++m->na == n){
-                unsigned ch = m->acc;
-                if(n == 4u) ch = (uint8_t)NUMERIC[ch];
-                if(m->taint) addc(m, GAP);
-                else if(ch - 32u < 95u) addc(m, ch);
-                m->taint = 0;
-                m->acc = m->na = 0;
-            }
-            if(m->func == FUNC_NUMERIC){
+
+            // Alpha accumulator (7 bits)
+            if (decodeAlpha) {
                 m->aacc |= (uint8_t)(bit << m->ana);
-                if(++m->ana == 7u){
+                if(++m->ana == nAlpha){
                     unsigned ch = m->aacc;
                     if(m->ataint) adda(m, GAP);
-                    else if(ch - 32u < 95u) adda(m, ch);
+                    else if(ch < 128u) adda(m, ALPHA[ch]);
                     else if(m->actrl < 255u) m->actrl++;
                     m->ataint = 0;
                     m->aacc = m->ana = 0;
+                }
+            }
+
+            // Numeric accumulator (4 bits)
+            if (decodeNumeric) {
+                m->acc |= (uint8_t)(bit << m->na);
+                if(++m->na == nNumeric){
+                    unsigned ch = m->acc;
+                    ch = (uint8_t)NUMERIC[ch];
+                    if(m->taint) addn(m, GAP);
+                    else if(ch - 32u < 95u) addn(m, ch);
+                    m->taint = 0;
+                    m->acc = m->na = 0;
                 }
             }
         }
@@ -928,6 +1083,11 @@ static void codeword(sl_t *m, uint32_t cw){
     m->has = 1;
     m->acc = m->na = m->len = m->taint = m->badrun = m->alpha = 0;
     m->alen = m->aacc = m->ana = m->ataint = m->actrl = 0;
+    m->nlen = 0;  // reset numeric buffer
+    // Clear text buffers for selectBestDecoding (text will be set by that function)
+    pocsag_memset(m->text, 0, MSG_MAX);
+    pocsag_memset(m->atext, 0, MSG_MAX);
+    pocsag_memset(m->ntext, 0, MSG_MAX);
     m->nFixed = m->nBad = 0;
 }
 
@@ -989,6 +1149,8 @@ static void pocsag_reset_slicer(sl_t *m)
     m->func = 0;
     m->ok = 0;
     m->nFixed = 0; m->nBad = 0;
+    m->nlen = 0;  // reset numeric buffer length
+    // Note: text, atext, ntext not zeroed for performance (replaced by later writes)
 }
 
 static void pocsag_apply_baud(void)
@@ -1471,6 +1633,17 @@ static void listen(uint32_t dwell_ms){
                 ledTick(); /* Évite les trous d'échantillonnage pendant le décodage actif */
             }
             if (g_pocsagScanStop) break;
+
+            house();
+            while ((int32_t)(pocsag_cycles_48mhz() - next) >= 0) {
+                next += CYC_PER_SAMPLE;
+                g.n++;
+                for (unsigned k = 0; k < NSL; k++) {
+                    if (sl[k].word == BATCH_WORDS) sl[k].excuse = 1;
+                    sl[k].phase += sl[k].step;
+                    if (sl[k].phase >= 65536) { sl[k].phase -= 65536; seqBit(&sl[k], 0); }
+                }
+            }
         }
 
         bool inBatch = false;
@@ -1497,18 +1670,6 @@ static void listen(uint32_t dwell_ms){
             break;
         }
         if (elapsed >= MS_SAMPLES(POCSAG_MAX_RX_MS)) break;
-
-        if (cnt == 0) {
-            while ((int32_t)(pocsag_cycles_48mhz() - next) >= 0) {
-                next += CYC_PER_SAMPLE;
-                g.n++;
-                for (unsigned k = 0; k < NSL; k++) {
-                    if (sl[k].word == BATCH_WORDS) sl[k].excuse = 1;
-                    sl[k].phase += sl[k].step;
-                    if (sl[k].phase >= 65536) { sl[k].phase -= 65536; seqBit(&sl[k], 0); }
-                }
-            }
-        }
     }
     for (unsigned k = 0; k < NSL; k++) {
         closePage(&sl[k]);
